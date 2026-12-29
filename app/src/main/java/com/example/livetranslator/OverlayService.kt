@@ -1,192 +1,155 @@
 package com.example.livetranslator
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.PixelFormat
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
-import android.os.Bundle
 import android.os.IBinder
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
-import android.widget.TextView
 import androidx.core.app.NotificationCompat
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
-import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 class OverlayService : Service() {
-    private lateinit var windowManager: WindowManager
-    private var overlayView: View? = null
-    private var subtitleText: TextView? = null
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var translator: Translator? = null
-    private var targetLang = "en-US"
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        startForegroundNotification()
-        initOverlay()
-    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var captureJob: Job? = null
+    private var mediaProjection: MediaProjection? = null
+    private var audioRecord: AudioRecord? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        targetLang = intent?.getStringExtra("LANG") ?: "en-US"
-        initTranslator(targetLang)
-        startListening()
+        ensureNotification()
+
+        val targetHint = intent?.getStringExtra(EXTRA_TARGET_HINT) ?: "stripchat"
+        if (!TargetFilter.isAllowedTarget(targetHint)) {
+            stopCapture()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(EXTRA_DATA)
+        }
+
+        if (resultCode == Activity.RESULT_OK && data != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            stopCapture()
+            val mpManager = getSystemService(MediaProjectionManager::class.java)
+            mediaProjection = mpManager.getMediaProjection(resultCode, data)
+            startInternalAudioCapture(mediaProjection!!)
+        }
+
         return START_STICKY
     }
 
-    private fun startForegroundNotification() {
-        val channelId = "live_translator_channel"
+    private fun startInternalAudioCapture(projection: MediaProjection) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+
+        val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .build()
+
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(16000)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+
+        val minBuf = AudioRecord.getMinBufferSize(
+            16000,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+
+        audioRecord = AudioRecord.Builder()
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(minBuf)
+            .setAudioPlaybackCaptureConfig(config)
+            .build()
+
+        audioRecord?.startRecording()
+
+        captureJob = serviceScope.launch {
+            val buffer = ByteArray(minBuf)
+            while (isActive) {
+                val read = audioRecord?.read(buffer, 0, buffer.size) ?: -1
+                if (read > 0) {
+                    // 다음 단계에서 STT 텍스트를 받아 AutoKoreanTranslator로 연결
+                }
+            }
+        }
+    }
+
+    private fun stopCapture() {
+        captureJob?.cancel()
+        captureJob = null
+        try {
+            audioRecord?.stop()
+        } catch (_: IllegalStateException) {
+        }
+        audioRecord?.release()
+        audioRecord = null
+        mediaProjection?.stop()
+        mediaProjection = null
+    }
+
+    private fun ensureNotification() {
+        val channelId = "stripchat_overlay_channel"
+        val manager = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                channelId,
-                "실시간 AI 자막",
-                NotificationManager.IMPORTANCE_LOW
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    channelId,
+                    "Stripchat 자막 캡처",
+                    NotificationManager.IMPORTANCE_LOW
+                )
             )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
+
         val notification: Notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("실시간 AI 자막 실행 중")
-            .setContentText("음성을 인식하고 번역 자막을 표시합니다.")
+            .setContentTitle("LiveTranslator (Stripchat 전용)")
+            .setContentText("YouTube 차단됨 · 오디오 포커스 미점유")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
             .build()
-        startForeground(1, notification)
-    }
 
-    private fun initOverlay() {
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        subtitleText = TextView(this).apply {
-            text = "자막 대기 중..."
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#CC000000"))
-            setPadding(32, 20, 32, 20)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1001, notification)
         }
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = 180
-        }
-
-        subtitleText?.setOnTouchListener(object : View.OnTouchListener {
-            private var initialX = 0
-            private var initialY = 0
-            private var touchX = 0f
-            private var touchY = 0f
-
-            override fun onTouch(v: View?, event: MotionEvent?): Boolean {
-                when (event?.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        initialX = params.x
-                        initialY = params.y
-                        touchX = event.rawX
-                        touchY = event.rawY
-                        return true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        params.x = initialX + (event.rawX - touchX).toInt()
-                        params.y = initialY - (event.rawY - touchY).toInt()
-                        windowManager.updateViewLayout(overlayView, params)
-                        return true
-                    }
-                }
-                return false
-            }
-        })
-
-        overlayView = subtitleText
-        windowManager.addView(overlayView, params)
-    }
-
-    private fun initTranslator(langCode: String) {
-        val mlLang = when (langCode) {
-            "es-ES" -> TranslateLanguage.SPANISH
-            "zh-CN" -> TranslateLanguage.CHINESE
-            "it-IT" -> TranslateLanguage.ITALIAN
-            else -> TranslateLanguage.ENGLISH
-        }
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(mlLang)
-            .setTargetLanguage(TranslateLanguage.KOREAN)
-            .build()
-        translator?.close()
-        translator = Translation.getClient(options)
-        translator?.downloadModelIfNeeded()
-    }
-
-    private fun startListening() {
-        speechRecognizer?.destroy()
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onError(error: Int) {
-                    startListening()
-                }
-                override fun onResults(results: Bundle?) {
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spoken = matches?.firstOrNull()
-                    if (!spoken.isNullOrBlank()) {
-                        translateAndShow(spoken)
-                    }
-                    startListening()
-                }
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spoken = matches?.firstOrNull()
-                    if (!spoken.isNullOrBlank()) {
-                        translateAndShow(spoken)
-                    }
-                }
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-        }
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, targetLang)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        }
-        speechRecognizer?.startListening(intent)
-    }
-
-    private fun translateAndShow(sourceText: String) {
-        translator?.translate(sourceText)
-            ?.addOnSuccessListener { translated ->
-                subtitleText?.text = "$translated\n$sourceText"
-            }
-            ?.addOnFailureListener {
-                subtitleText?.text = sourceText
-            }
     }
 
     override fun onDestroy() {
-        speechRecognizer?.destroy()
-        translator?.close()
-        if (overlayView != null) {
-            windowManager.removeView(overlayView)
-        }
+        stopCapture()
+        serviceScope.cancel()
         super.onDestroy()
     }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val EXTRA_RESULT_CODE = "resultCode"
+        const val EXTRA_DATA = "data"
+        const val EXTRA_TARGET_HINT = "targetHint"
+    }
 }
+
